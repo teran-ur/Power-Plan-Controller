@@ -1,0 +1,47 @@
+# Rust / Cargo build artifacts (Cargo.lock is intentionally tracked for binary applications)
+/target/
+**/*.rs.bk
+*.pdb
+*.ilk
+*.obj
+*.res
+*.exp
+*.lib
+
+# Packaging / Inno Setup outputs
+/installer/Output/
+/dist/
+*.exe
+*.msi
+
+# Logs and temporary files
+*.log
+*.tmp
+*.bak
+*.orig
+.env
+.env.*
+
+# Editors and IDEs
+.vscode/
+.idea/
+.vs/
+*.iml
+*.suo
+*.user
+*.swp
+*.swo
+*~
+
+# Operating system files
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+.DS_Store
+
+# Local AI assistant files
+AGENTS.md
+CLAUDE.md
+.gemini/
+.claude/
+.cursor/
