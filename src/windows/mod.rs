@@ -149,3 +149,61 @@ pub fn request_quit() {
     // calling thread's message queue.
     unsafe { PostQuitMessage(0) };
 }
+
+/// Opens Windows Control Panel's Power Options page (`Microsoft.PowerOptions`).
+pub fn open_power_options_control_panel() -> Result<(), String> {
+    std::process::Command::new("control.exe")
+        .args(["/name", "Microsoft.PowerOptions"])
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("failed to open Control Panel Power Options: {err}"))
+}
+
+/// Opens a native Windows file picker for selecting a `.ico` or `.png` icon file.
+pub fn pick_icon_file(owner: HWND, plan_name: &str) -> Option<std::path::PathBuf> {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR,
+        OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+
+    let filter: Vec<u16> =
+        "Icon and PNG files (*.ico;*.png)\0*.ico;*.png\0Windows Icons (*.ico)\0*.ico\0PNG Images (*.png)\0*.png\0\0"
+            .encode_utf16()
+            .collect();
+    let title = HSTRING::from(format!("Choose Icon for {plan_name}"));
+    let mut file_buf = vec![0u16; 4096];
+
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: windows::core::PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        Flags: OFN_EXPLORER
+            | OFN_FILEMUSTEXIST
+            | OFN_PATHMUSTEXIST
+            | OFN_HIDEREADONLY
+            | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+
+    // SAFETY: All pointers in `ofn` (`filter`, `file_buf`, `title`) are valid,
+    // NUL-terminated UTF-16 buffers that outlive the modal `GetOpenFileNameW` call.
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) }.as_bool();
+    if !ok {
+        return None;
+    }
+
+    let len = file_buf
+        .iter()
+        .position(|&ch| ch == 0)
+        .unwrap_or(file_buf.len());
+    if len == 0 {
+        return None;
+    }
+    Some(std::path::PathBuf::from(String::from_utf16_lossy(
+        &file_buf[..len],
+    )))
+}

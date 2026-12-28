@@ -65,20 +65,19 @@ pub struct TrayController {
 impl TrayController {
     /// Creates the system tray icon initialized from `snapshot` and `icons`.
     pub fn new(snapshot: &PowerPlanSnapshot, icons: &IconLibrary) -> Result<Self, TrayError> {
-        let category = IconLibrary::category_for_snapshot(snapshot);
         let tray_menu = menu::build_tray_menu(snapshot, false)?;
         let tooltip = menu::format_tooltip(snapshot);
 
         let tray_icon = TrayIconBuilder::new()
             .with_id(TRAY_ICON_ID)
             .with_menu(Box::new(tray_menu))
-            .with_icon(icons.tray_icon(category))
+            .with_icon(icons.tray_icon_for_snapshot(snapshot))
             .with_tooltip(tooltip)
             .with_menu_on_left_click(false)
             .with_menu_on_right_click(true)
             .build()?;
 
-        icons.apply_to_window(HWND(tray_icon.window_handle()), category);
+        icons.apply_to_window_for_snapshot(HWND(tray_icon.window_handle()), snapshot);
 
         Ok(Self { tray_icon })
     }
@@ -90,10 +89,10 @@ impl TrayController {
         icons: &IconLibrary,
         busy: bool,
     ) -> Result<(), TrayError> {
-        let category = IconLibrary::category_for_snapshot(snapshot);
         let tray_menu = menu::build_tray_menu(snapshot, busy)?;
-        self.tray_icon.set_icon(Some(icons.tray_icon(category)))?;
-        icons.apply_to_window(HWND(self.tray_icon.window_handle()), category);
+        self.tray_icon
+            .set_icon(Some(icons.tray_icon_for_snapshot(snapshot)))?;
+        icons.apply_to_window_for_snapshot(HWND(self.tray_icon.window_handle()), snapshot);
         self.tray_icon.set_menu(Some(Box::new(tray_menu)));
         self.tray_icon
             .set_tooltip(Some(menu::format_tooltip(snapshot)))?;

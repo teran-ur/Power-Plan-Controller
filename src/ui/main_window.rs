@@ -9,7 +9,9 @@ use windows::Win32::Graphics::Gdi::{
     HGDIOBJ, OUT_DEFAULT_PRECIS,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::SystemServices::{SS_ETCHEDHORZ, SS_LEFT};
+use windows::Win32::System::SystemServices::{
+    SS_CENTERIMAGE, SS_ETCHEDHORZ, SS_ICON, SS_LEFT, SS_REALSIZECONTROL,
+};
 use windows::Win32::UI::Controls::{
     InitCommonControlsEx, BST_CHECKED, BST_UNCHECKED, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
 };
@@ -20,9 +22,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
     SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, BM_SETCHECK, BN_CLICKED,
     BS_CHECKBOX, BS_PUSHBUTTON, BS_RADIOBUTTON, GWLP_USERDATA, IDC_ARROW, SPI_GETWORKAREA,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
-    WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    STM_SETICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_SETFONT, WM_TIMER, WNDCLASSEXW,
+    WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 use crate::app::APP_NAME;
@@ -41,6 +43,9 @@ const WINDOW_STYLE_FLAGS: WINDOW_STYLE =
 const ID_BTN_REFRESH: u16 = 1001;
 const ID_BTN_MINIMISE: u16 = 1002;
 const ID_BTN_EXIT: u16 = 1003;
+const ID_BTN_CONTROL_PANEL: u16 = 1004;
+const ID_BTN_CHANGE_ICON: u16 = 1005;
+const ID_BTN_RESET_ICON: u16 = 1006;
 const ID_CHK_START_MINIMIZED: u16 = 1101;
 const ID_CHK_CLOSE_TO_TRAY: u16 = 1102;
 const ID_CHK_START_WITH_WINDOWS: u16 = 1103;
@@ -59,6 +64,9 @@ const DIVIDER_GAP_LOGICAL: i32 = 10;
 pub enum WindowEvent {
     SelectPlanIndex(usize),
     Refresh,
+    OpenPowerOptions,
+    ChangeActivePlanIcon,
+    ResetActivePlanIcon,
     MinimiseToTray,
     CloseRequested,
     ExitRequested,
@@ -349,11 +357,15 @@ pub struct MainWindow {
     dpi: u32,
     fonts: FontSet,
 
+    pic_active_icon: HWND,
     lbl_current_heading: HWND,
     lbl_active_plan: HWND,
     div_top: HWND,
     lbl_available_heading: HWND,
     plans: PlanControls,
+    btn_change_icon: HWND,
+    btn_reset_icon: HWND,
+    btn_control_panel: HWND,
     div_mid: HWND,
     lbl_prefs_heading: HWND,
     chk_start_minimized: HWND,
@@ -409,6 +421,14 @@ impl MainWindow {
         let dpi = if raw_dpi == 0 { 96 } else { raw_dpi };
         let fonts = FontSet::new(dpi);
 
+        let pic_active_icon = create_child(
+            w!("STATIC"),
+            "",
+            WINDOW_STYLE(SS_ICON.0 | SS_CENTERIMAGE.0 | SS_REALSIZECONTROL.0),
+            0,
+            hwnd,
+            hinstance,
+        )?;
         let lbl_current_heading = create_child(
             w!("STATIC"),
             "CURRENT POWER PLAN",
@@ -438,6 +458,30 @@ impl MainWindow {
             "AVAILABLE POWER PLANS",
             WINDOW_STYLE(SS_LEFT.0),
             0,
+            hwnd,
+            hinstance,
+        )?;
+        let btn_change_icon = create_child(
+            w!("BUTTON"),
+            "Change Icon...",
+            WINDOW_STYLE(BS_PUSHBUTTON as u32 | WS_TABSTOP.0),
+            ID_BTN_CHANGE_ICON as usize,
+            hwnd,
+            hinstance,
+        )?;
+        let btn_reset_icon = create_child(
+            w!("BUTTON"),
+            "Reset Icon",
+            WINDOW_STYLE(BS_PUSHBUTTON as u32 | WS_TABSTOP.0),
+            ID_BTN_RESET_ICON as usize,
+            hwnd,
+            hinstance,
+        )?;
+        let btn_control_panel = create_child(
+            w!("BUTTON"),
+            "Power Options (Control Panel)",
+            WINDOW_STYLE(BS_PUSHBUTTON as u32 | WS_TABSTOP.0),
+            ID_BTN_CONTROL_PANEL as usize,
             hwnd,
             hinstance,
         )?;
@@ -520,6 +564,7 @@ impl MainWindow {
             state,
             dpi,
             fonts,
+            pic_active_icon,
             lbl_current_heading,
             lbl_active_plan,
             div_top,
@@ -530,6 +575,9 @@ impl MainWindow {
                 empty_label: None,
                 signature: Vec::new(),
             },
+            btn_change_icon,
+            btn_reset_icon,
+            btn_control_panel,
             div_mid,
             lbl_prefs_heading,
             chk_start_minimized,
@@ -659,9 +707,24 @@ impl MainWindow {
             set_enabled(*btn_hwnd, !busy);
         }
         set_enabled(self.btn_refresh, !busy);
+        set_enabled(self.btn_change_icon, !busy);
+        set_enabled(
+            self.btn_reset_icon,
+            !busy && icons.has_custom_icon(&snapshot.active.guid),
+        );
 
-        let category = IconLibrary::category_for_snapshot(snapshot);
-        icons.apply_to_window(self.hwnd, category);
+        icons.apply_to_window_for_snapshot(self.hwnd, snapshot);
+        let big_hicon = icons.window_big_hicon_for_snapshot(snapshot);
+        // SAFETY: `self.pic_active_icon` is a valid `SS_ICON` static control owned by `self`,
+        // and `big_hicon` remains valid inside `IconLibrary` while attached.
+        unsafe {
+            let _ = SendMessageW(
+                self.pic_active_icon,
+                STM_SETICON,
+                Some(WPARAM(big_hicon.0 as usize)),
+                None,
+            );
+        }
     }
 
     /// Synchronizes preference checkboxes with `settings`.
@@ -700,6 +763,9 @@ impl MainWindow {
         if let Some(hwnd) = self.plans.empty_label {
             set_font(hwnd, &self.fonts.body);
         }
+        set_font(self.btn_change_icon, &self.fonts.body);
+        set_font(self.btn_reset_icon, &self.fonts.body);
+        set_font(self.btn_control_panel, &self.fonts.body);
         set_font(self.lbl_prefs_heading, &self.fonts.section);
         set_font(self.chk_start_minimized, &self.fonts.body);
         set_font(self.chk_close_to_tray, &self.fonts.body);
@@ -732,6 +798,10 @@ impl MainWindow {
             + sec
             + scale_px(4, self.dpi)
             + plan_rows * row_h
+            + scale_px(8, self.dpi)
+            + btn_h
+            + scale_px(8, self.dpi)
+            + btn_h
             + gap
             + 2
             + gap
@@ -762,9 +832,22 @@ impl MainWindow {
         let gap = scale_px(DIVIDER_GAP_LOGICAL, self.dpi);
 
         let mut y = pad;
-        move_control(self.lbl_current_heading, pad, y, inner_w, sec);
+        let header_h = sec + scale_px(2, self.dpi) + active_h;
+        let icon_size = scale_px(32, self.dpi);
+        let icon_gap = scale_px(10, self.dpi);
+        let text_x = pad + icon_size + icon_gap;
+        let text_w = inner_w - icon_size - icon_gap;
+
+        move_control(
+            self.pic_active_icon,
+            pad,
+            y + (header_h - icon_size) / 2,
+            icon_size,
+            icon_size,
+        );
+        move_control(self.lbl_current_heading, text_x, y, text_w, sec);
         y += sec + scale_px(2, self.dpi);
-        move_control(self.lbl_active_plan, pad, y, inner_w, active_h);
+        move_control(self.lbl_active_plan, text_x, y, text_w, active_h);
         y += active_h + gap;
 
         move_control(self.div_top, pad, y, inner_w, 2);
@@ -798,7 +881,27 @@ impl MainWindow {
                 y += row_h;
             }
         }
-        y += gap;
+        y += scale_px(8, self.dpi);
+        let change_icon_w = scale_px(118, self.dpi);
+        let reset_icon_w = scale_px(94, self.dpi);
+        let row_btn_gap = scale_px(8, self.dpi);
+        move_control(self.btn_change_icon, pad, y, change_icon_w, btn_h);
+        move_control(
+            self.btn_reset_icon,
+            pad + change_icon_w + row_btn_gap,
+            y,
+            reset_icon_w,
+            btn_h,
+        );
+        y += btn_h + scale_px(8, self.dpi);
+        move_control(
+            self.btn_control_panel,
+            pad,
+            y,
+            scale_px(190, self.dpi),
+            btn_h,
+        );
+        y += btn_h + gap;
 
         move_control(self.div_mid, pad, y, inner_w, 2);
         y += 2 + gap;
@@ -904,6 +1007,9 @@ unsafe extern "system" fn wnd_proc(
             if notify_code == BN_CLICKED {
                 match control_id {
                     ID_BTN_REFRESH => push_event(hwnd, WindowEvent::Refresh),
+                    ID_BTN_CONTROL_PANEL => push_event(hwnd, WindowEvent::OpenPowerOptions),
+                    ID_BTN_CHANGE_ICON => push_event(hwnd, WindowEvent::ChangeActivePlanIcon),
+                    ID_BTN_RESET_ICON => push_event(hwnd, WindowEvent::ResetActivePlanIcon),
                     ID_BTN_MINIMISE => push_event(hwnd, WindowEvent::MinimiseToTray),
                     ID_BTN_EXIT => push_event(hwnd, WindowEvent::ExitRequested),
                     ID_CHK_START_MINIMIZED => push_event(hwnd, WindowEvent::ToggleStartMinimized),

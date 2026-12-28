@@ -4,6 +4,7 @@ use crate::app::APP_NAME;
 use crate::power::model::{PowerPlanGuid, PowerPlanSnapshot};
 
 pub const MENU_ID_OPEN: &str = "ppc.action.open";
+pub const MENU_ID_POWER_OPTIONS: &str = "ppc.action.power_options";
 pub const MENU_ID_REFRESH: &str = "ppc.action.refresh";
 pub const MENU_ID_EXIT: &str = "ppc.action.exit";
 const MENU_ID_PLAN_PREFIX: &str = "ppc.plan.";
@@ -16,6 +17,7 @@ const MAX_TOOLTIP_UTF16_UNITS: usize = 127;
 pub enum TrayCommand {
     SelectPlan(PowerPlanGuid),
     Open,
+    OpenPowerOptions,
     Refresh,
     Exit,
 }
@@ -29,6 +31,7 @@ pub fn plan_menu_id(guid: &PowerPlanGuid) -> String {
 pub fn parse_menu_id(id: &str) -> Option<TrayCommand> {
     match id {
         MENU_ID_OPEN => Some(TrayCommand::Open),
+        MENU_ID_POWER_OPTIONS => Some(TrayCommand::OpenPowerOptions),
         MENU_ID_REFRESH => Some(TrayCommand::Refresh),
         MENU_ID_EXIT => Some(TrayCommand::Exit),
         other => other
@@ -103,6 +106,12 @@ pub fn build_tray_menu(
 
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&MenuItem::with_id(MENU_ID_OPEN, "Open", true, None))?;
+    menu.append(&MenuItem::with_id(
+        MENU_ID_POWER_OPTIONS,
+        "Power Options...",
+        true,
+        None,
+    ))?;
     menu.append(&MenuItem::with_id(MENU_ID_REFRESH, "Refresh", !busy, None))?;
     menu.append(&MenuItem::with_id(MENU_ID_EXIT, "Exit", true, None))?;
 
@@ -136,6 +145,10 @@ mod tests {
         let plan_id = plan_menu_id(&guid);
         assert_eq!(parse_menu_id(&plan_id), Some(TrayCommand::SelectPlan(guid)));
         assert_eq!(parse_menu_id(MENU_ID_OPEN), Some(TrayCommand::Open));
+        assert_eq!(
+            parse_menu_id(MENU_ID_POWER_OPTIONS),
+            Some(TrayCommand::OpenPowerOptions)
+        );
         assert_eq!(parse_menu_id(MENU_ID_REFRESH), Some(TrayCommand::Refresh));
         assert_eq!(parse_menu_id(MENU_ID_EXIT), Some(TrayCommand::Exit));
         assert_eq!(parse_menu_id("ppc.plan.invalid-guid"), None);

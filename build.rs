@@ -43,8 +43,9 @@ fn main() {
         res.set_icon("assets/icons/app.ico");
         res.set_manifest(APP_MANIFEST);
         res.set("ProductName", "Power Plan Controller");
+        res.set("FileDescription", "Power Plan Controller");
         res.set(
-            "FileDescription",
+            "Comments",
             "Lightweight Windows Power Plan Management Utility",
         );
         res.set("InternalName", "PowerPlanController");

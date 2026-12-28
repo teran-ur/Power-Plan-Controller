@@ -8,12 +8,13 @@ Target platform: Windows 10 and Windows 11 (x64).
 
 - **Tray-first switching:** Right-click the notification-area icon and click any discovered power plan (no more than two clicks). Active plan is marked with a checkmark and shown in the hover tooltip.
 - **Dynamic application icons:** Multi-resolution `.ico` family (`16×16`, `32×32`, `48×48`, `256×256`) switches dynamically across the system tray, main window title bar, and running taskbar icon to match the confirmed active plan:
-  - **Balanced** — steel-blue balance scale
+  - **Balanced** — steel-blue centered gauge dial
   - **Power Saver** — emerald-green battery
   - **High Performance** — amber-orange lightning bolt
   - **Ultimate Performance** — deep crimson double chevrons
   - **Custom / Unknown** — slate-graphite default power symbol
-- **Compact native Win32 main window:** Traditional understated Windows layout with Common Controls v6, Per-Monitor V2 DPI scaling, keyboard navigation (`Tab`, `Arrow`, `Space`, `Enter`), active plan display, radio list of all plans, preferences, **Refresh**, **Minimise to tray**, and **Exit**.
+  - **Custom per-plan overrides:** Use **Change Icon...** / **Reset Icon** in the main window to assign any `.ico` or `.png` file to the active plan (copied into `<config_dir>\icons\<guid>.ico`).
+- **Compact native Win32 main window:** Traditional understated Windows layout with Common Controls v6, Per-Monitor V2 DPI scaling, keyboard navigation (`Tab`, `Arrow`, `Space`, `Enter`), active plan display, radio list of all plans, **Change Icon... / Reset Icon**, a one-click **Power Options (Control Panel)** button, preferences, **Refresh**, **Minimise to tray**, and **Exit**.
 - **External change detection:** Event-driven Win32 `RegisterPowerSettingNotification` (`GUID_POWERSCHEME_PERSONALITY`) paired with a conservative 15-second in-process `PowerGetActiveScheme` fallback (spawns zero `powercfg.exe` processes while idle).
 - **Safe power-plan control:** Validates and normalizes GUIDs, checks plan membership before switching, invokes `powercfg.exe` with explicit arguments (`CREATE_NO_WINDOW`, no shell), and confirms the active scheme before updating any UI surface.
 - **Versioned preferences:** Small JSON config at `%APPDATA%\PowerPlanController\settings.json` with safe fallback defaults for missing, malformed, or unsupported versions. Optional per-user **Start with Windows** (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\PowerPlanController`).
@@ -35,22 +36,25 @@ Target platform: Windows 10 and Windows 11 (x64).
 
 ## Usage
 
-- `PowerPlanController.exe` — Starts the utility in the system tray (single-instance). Left-click the tray icon or choose **Open** from the context menu to show the main window. Closing the main window minimises to the tray by default; use **Exit** to shut down completely.
+- `PowerPlanController.exe` — Launches the utility (single-instance). On the very first launch (before `settings.json` exists), the main window opens visibly while **Start minimised to tray** is ticked and saved so subsequent launches start minimised to the tray unless you untick it. Left-click the tray icon or choose **Open** from the context menu to show the main window. Closing the main window minimises to the tray by default; use **Exit** to shut down completely.
 - `PowerPlanController.exe --list` — Prints the detected active and available power plans (CLI diagnostic mode).
 - `PowerPlanController.exe --switch <GUID>` — Switches to the specified discovered power plan and confirms the active scheme.
 
 ## Configuration
 
-User preferences are stored in `%APPDATA%\PowerPlanController\settings.json`:
+User preferences are stored in `%APPDATA%\PowerPlanController\settings.json` by default, or in **portable mode** next to `PowerPlanController.exe` whenever a sibling `settings.json`, `icons/` directory, or `portable.flag` file is present:
 
 ```json
 {
   "version": 1,
   "start_minimized": true,
   "close_to_tray": true,
-  "start_with_windows": false
+  "start_with_windows": false,
+  "custom_icons": {}
 }
 ```
+
+- Custom icons chosen via **Change Icon...** are saved as `<config_dir>\icons\<guid>.ico` and referenced by relative filename so the entire folder remains portable. You can also drop `<guid>.ico` files directly into `icons/`.
 
 - Missing, malformed, or unsupported-version files safely fall back to defaults.
 - The active Windows power plan is **never** stored as authoritative configuration; Windows is always queried directly.

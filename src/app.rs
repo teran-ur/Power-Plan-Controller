@@ -163,9 +163,19 @@ fn handle_refresh(
     }
 }
 
+fn should_show_window_on_launch(settings: &config::Settings, is_first_launch: bool) -> bool {
+    is_first_launch || !settings.start_minimized
+}
+
 fn save_settings_with_feedback(settings: &config::Settings) {
     if let Err(err) = config::settings::save(settings) {
         windows::show_error_dialog(APP_NAME, &format!("Failed to save preferences:\n\n{err}"));
+    }
+}
+
+fn handle_open_power_options() {
+    if let Err(err) = windows::open_power_options_control_panel() {
+        windows::show_error_dialog(APP_NAME, &format!("Failed to open Power Options:\n\n{err}"));
     }
 }
 
@@ -184,14 +194,16 @@ fn run_tray() -> ExitCode {
         }
     };
 
-    let mut settings = config::settings::load();
+    let loaded = config::settings::load_with_status();
+    let is_first_launch = loaded.is_first_launch;
+    let mut settings = loaded.settings;
     // Reconcile the launch-at-login checkbox with the real Windows registry state
     // without modifying the registry during startup.
     settings.start_with_windows = startup::is_launch_at_login_enabled();
 
     // Load icons before creating any window or tray handle so Rust's reverse drop order
     // guarantees `IconLibrary` outlives every handle referencing its `HICON`s.
-    let icons = match IconLibrary::load() {
+    let mut icons = match IconLibrary::load() {
         Ok(icons) => icons,
         Err(err) => {
             windows::show_error_dialog(
@@ -201,6 +213,7 @@ fn run_tray() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    icons.load_custom_overrides(&settings);
 
     let controller = PowerPlanController::with_powercfg();
     let mut current_snapshot = match controller.snapshot() {
@@ -225,8 +238,11 @@ fn run_tray() -> ExitCode {
         }
     };
 
-    if !settings.start_minimized {
+    if should_show_window_on_launch(&settings, is_first_launch) {
         main_window.show();
+    }
+    if is_first_launch {
+        let _ = config::settings::save(&settings);
     }
 
     // Event-driven power-setting notifications plus conservative 15s native fallback.
@@ -287,6 +303,7 @@ fn run_tray() -> ExitCode {
                     );
                     main_window.show();
                 }
+                TrayCommand::OpenPowerOptions => handle_open_power_options(),
                 TrayCommand::Exit => {
                     exiting = true;
                     windows::request_quit();
@@ -347,6 +364,68 @@ fn run_tray() -> ExitCode {
                     &mut current_snapshot,
                     true,
                 ),
+                WindowEvent::OpenPowerOptions => handle_open_power_options(),
+                WindowEvent::ChangeActivePlanIcon => {
+                    let guid = current_snapshot.active.guid.clone();
+                    if let Some(path) = windows::pick_icon_file(
+                        main_window.hwnd(),
+                        current_snapshot.active_display_name(),
+                    ) {
+                        match std::fs::read(&path) {
+                            Ok(bytes) => match icons.set_custom_icon(guid.clone(), &bytes) {
+                                Ok((normalized_ico, _retired)) => {
+                                    sync_all_surfaces(
+                                        &current_snapshot,
+                                        &tray,
+                                        &mut main_window,
+                                        &icons,
+                                        false,
+                                    );
+                                    match config::settings::save_custom_icon_bytes(
+                                        guid.as_str(),
+                                        &normalized_ico,
+                                    ) {
+                                        Ok(filename) => {
+                                            settings
+                                                .custom_icons
+                                                .insert(guid.as_str().to_string(), filename);
+                                            save_settings_with_feedback(&settings);
+                                        }
+                                        Err(err) => {
+                                            windows::show_error_dialog(
+                                                APP_NAME,
+                                                &format!("Failed to store custom icon:\n\n{err}"),
+                                            );
+                                        }
+                                    }
+                                    // `_retired` drops here after all HICON references are replaced.
+                                }
+                                Err(err) => {
+                                    windows::show_error_dialog(
+                                        APP_NAME,
+                                        &format!("Failed to load selected icon:\n\n{err}"),
+                                    );
+                                }
+                            },
+                            Err(err) => {
+                                windows::show_error_dialog(
+                                    APP_NAME,
+                                    &format!("Failed to read icon file:\n\n{err}"),
+                                );
+                            }
+                        }
+                    }
+                }
+                WindowEvent::ResetActivePlanIcon => {
+                    let guid = current_snapshot.active.guid.clone();
+                    let _retired = icons.remove_custom_icon(&guid);
+                    if let Some(old_file) = settings.custom_icons.remove(guid.as_str()) {
+                        config::settings::remove_custom_icon_file(&old_file);
+                    }
+                    sync_all_surfaces(&current_snapshot, &tray, &mut main_window, &icons, false);
+                    save_settings_with_feedback(&settings);
+                    // `_retired` drops here after all HICON references are replaced.
+                }
                 WindowEvent::MinimiseToTray => main_window.hide(),
                 WindowEvent::CloseRequested => {
                     if settings.close_to_tray {
@@ -479,6 +558,20 @@ mod tests {
     #[test]
     fn application_identity_constants_are_expected() {
         assert_eq!(APP_NAME, "Power Plan Controller");
+    }
+
+    #[test]
+    fn shows_window_on_first_launch_and_respects_preference_afterwards() {
+        let defaults = config::Settings::default();
+        assert!(defaults.start_minimized);
+        assert!(should_show_window_on_launch(&defaults, true));
+        assert!(!should_show_window_on_launch(&defaults, false));
+
+        let show_always = config::Settings {
+            start_minimized: false,
+            ..defaults
+        };
+        assert!(should_show_window_on_launch(&show_always, false));
     }
 
     #[test]

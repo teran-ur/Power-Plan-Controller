@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
+use std::fs;
 use std::mem::ManuallyDrop;
 
 use tray_icon::Icon as TrayImage;
@@ -9,7 +11,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ICON_SMALL, LR_DEFAULTCOLOR, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
 };
 
-use crate::power::model::{PlanCategory, PowerPlanSnapshot};
+use crate::config::settings::{self, Settings};
+use crate::power::model::{PlanCategory, PowerPlanGuid, PowerPlanSnapshot};
 
 const ICO_BALANCED: &[u8] = include_bytes!("../../assets/icons/balanced.ico");
 const ICO_POWER_SAVER: &[u8] = include_bytes!("../../assets/icons/power-saver.ico");
@@ -245,17 +248,70 @@ impl CategoryIcons {
     }
 }
 
-/// Holds loaded native icons for every [`PlanCategory`] for the lifetime of the app.
+/// Validates `.ico` bytes or wraps a valid `.png` image into a 1-entry `.ico` container.
+pub fn normalize_icon_bytes(bytes: &[u8]) -> Result<Vec<u8>, IconError> {
+    const PNG_SIG: &[u8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.starts_with(PNG_SIG) {
+        if bytes.len() < 24 || &bytes[12..16] != b"IHDR" {
+            return Err(IconError::InvalidIcoFormat("invalid PNG header"));
+        }
+        let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        if width == 0 || height == 0 {
+            return Err(IconError::InvalidIcoFormat("invalid PNG dimensions"));
+        }
+        let payload_len = u32::try_from(bytes.len())
+            .map_err(|_| IconError::InvalidIcoFormat("PNG file too large"))?;
+
+        let dim_byte = |d: u32| -> u8 {
+            if d >= 256 {
+                0
+            } else {
+                d as u8
+            }
+        };
+
+        let mut ico = Vec::with_capacity(22 + bytes.len());
+        // ICONDIR (6 bytes)
+        ico.extend_from_slice(&0u16.to_le_bytes()); // reserved
+        ico.extend_from_slice(&1u16.to_le_bytes()); // type = icon
+        ico.extend_from_slice(&1u16.to_le_bytes()); // count = 1
+                                                    // ICONDIRENTRY (16 bytes)
+        ico.push(dim_byte(width));
+        ico.push(dim_byte(height));
+        ico.push(0); // color count
+        ico.push(0); // reserved
+        ico.extend_from_slice(&1u16.to_le_bytes()); // planes
+        ico.extend_from_slice(&32u16.to_le_bytes()); // bit count
+        ico.extend_from_slice(&payload_len.to_le_bytes());
+        ico.extend_from_slice(&22u32.to_le_bytes()); // image offset
+        ico.extend_from_slice(bytes);
+        return Ok(ico);
+    }
+
+    let _ = parse_ico_entries(bytes)?;
+    Ok(bytes.to_vec())
+}
+
+/// Keeps replaced `HICON` handles alive until after all windows and the tray icon
+/// have switched to their replacement handles.
+pub struct RetiredIcon(#[allow(dead_code)] CategoryIcons);
+
+/// Holds loaded native icons for every [`PlanCategory`] plus optional per-GUID custom
+/// overrides for the lifetime of the app.
 ///
 /// Ownership rule: `IconLibrary` must outlive any window passed to
 /// [`IconLibrary::apply_to_window`] because Win32 stores `WM_SETICON` handles
 /// without copying them.
 pub struct IconLibrary {
+    small_size: (u32, u32),
+    big_size: (u32, u32),
     balanced: CategoryIcons,
     power_saver: CategoryIcons,
     high_performance: CategoryIcons,
     ultimate_performance: CategoryIcons,
     custom: CategoryIcons,
+    custom_overrides: HashMap<PowerPlanGuid, CategoryIcons>,
 }
 
 impl IconLibrary {
@@ -279,12 +335,101 @@ impl IconLibrary {
         };
 
         Ok(Self {
+            small_size,
+            big_size,
             balanced: load_or_default(ICO_BALANCED)?,
             power_saver: load_or_default(ICO_POWER_SAVER)?,
             high_performance: load_or_default(ICO_HIGH_PERFORMANCE)?,
             ultimate_performance: load_or_default(ICO_ULTIMATE_PERFORMANCE)?,
             custom: CategoryIcons::from_ico(ICO_DEFAULT, small_size, big_size)?,
+            custom_overrides: HashMap::new(),
         })
+    }
+
+    /// Loads per-plan custom icons listed in `settings.custom_icons` and any drop-in
+    /// `<guid>.ico` files placed inside `<config_dir>\icons\`. Missing or invalid files
+    /// are skipped cleanly so built-in icons remain as fallbacks.
+    pub fn load_custom_overrides(&mut self, settings: &Settings) {
+        for (raw_guid, stored_value) in &settings.custom_icons {
+            let Ok(guid) = PowerPlanGuid::parse(raw_guid) else {
+                continue;
+            };
+            let Some(path) = settings::resolve_custom_icon_path(stored_value) else {
+                continue;
+            };
+            let Ok(raw_bytes) = fs::read(path) else {
+                continue;
+            };
+            let Ok(ico_bytes) = normalize_icon_bytes(&raw_bytes) else {
+                continue;
+            };
+            if let Ok(icons) = CategoryIcons::from_ico(&ico_bytes, self.small_size, self.big_size) {
+                self.custom_overrides.insert(guid, icons);
+            }
+        }
+
+        if let Some(dir) = settings::icons_dir() {
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let is_ico = path
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("ico"));
+                    if !is_ico {
+                        continue;
+                    }
+                    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    let Ok(guid) = PowerPlanGuid::parse(stem) else {
+                        continue;
+                    };
+                    if self.custom_overrides.contains_key(&guid) {
+                        continue;
+                    }
+                    let Ok(raw_bytes) = fs::read(&path) else {
+                        continue;
+                    };
+                    let Ok(ico_bytes) = normalize_icon_bytes(&raw_bytes) else {
+                        continue;
+                    };
+                    if let Ok(icons) =
+                        CategoryIcons::from_ico(&ico_bytes, self.small_size, self.big_size)
+                    {
+                        self.custom_overrides.insert(guid, icons);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Validates and installs a custom icon for `guid`.
+    ///
+    /// Returns the normalized `.ico` bytes to persist plus the previous icon wrapped
+    /// in [`RetiredIcon`] so callers can drop it only after reapplying handles.
+    pub fn set_custom_icon(
+        &mut self,
+        guid: PowerPlanGuid,
+        raw_bytes: &[u8],
+    ) -> Result<(Vec<u8>, Option<RetiredIcon>), IconError> {
+        let normalized = normalize_icon_bytes(raw_bytes)?;
+        let icons = CategoryIcons::from_ico(&normalized, self.small_size, self.big_size)?;
+        let old = self.custom_overrides.insert(guid, icons).map(RetiredIcon);
+        Ok((normalized, old))
+    }
+
+    /// Removes any custom icon override for `guid`, returning it as a [`RetiredIcon`].
+    pub fn remove_custom_icon(&mut self, guid: &PowerPlanGuid) -> Option<RetiredIcon> {
+        self.custom_overrides.remove(guid).map(RetiredIcon)
+    }
+
+    /// Returns `true` if `guid` currently has a loaded custom icon override.
+    pub fn has_custom_icon(&self, guid: &PowerPlanGuid) -> bool {
+        self.custom_overrides.contains_key(guid)
     }
 
     fn get(&self, category: PlanCategory) -> &CategoryIcons {
@@ -297,22 +442,31 @@ impl IconLibrary {
         }
     }
 
-    /// Returns a cheap `Arc`-cloned tray icon for `category`.
-    pub fn tray_icon(&self, category: PlanCategory) -> TrayImage {
-        self.get(category).tray.clone()
+    fn icons_for_snapshot(&self, snapshot: &PowerPlanSnapshot) -> &CategoryIcons {
+        if let Some(custom) = self.custom_overrides.get(&snapshot.active.guid) {
+            return custom;
+        }
+        self.get(Self::category_for_snapshot(snapshot))
     }
 
-    /// Applies the small (title bar) and large (taskbar / Alt+Tab) icons for `category`
-    /// to `hwnd` via `WM_SETICON`.
+    /// Returns a cheap `Arc`-cloned tray icon for `snapshot` (custom override or built-in).
+    pub fn tray_icon_for_snapshot(&self, snapshot: &PowerPlanSnapshot) -> TrayImage {
+        self.icons_for_snapshot(snapshot).tray.clone()
+    }
+
+    /// Returns the borrowed large `HICON` handle for `snapshot` (custom override or built-in).
     ///
-    /// Callers must ensure `self` outlives `hwnd` (or clears the window icons first).
-    pub fn apply_to_window(&self, hwnd: HWND, category: PlanCategory) {
+    /// Callers must ensure `self` (and any [`RetiredIcon`]) outlives controls holding this handle.
+    pub fn window_big_hicon_for_snapshot(&self, snapshot: &PowerPlanSnapshot) -> HICON {
+        self.icons_for_snapshot(snapshot).window_big.as_raw()
+    }
+
+    fn apply_icons_to_window(hwnd: HWND, icons: &CategoryIcons) {
         if hwnd.is_invalid() {
             return;
         }
-        let icons = self.get(category);
         // SAFETY: `hwnd` is checked non-null and both `HICON` handles remain owned and
-        // valid inside `self` while attached to the window.
+        // valid inside `IconLibrary` while attached to the window.
         unsafe {
             let _ = SendMessageW(
                 hwnd,
@@ -327,6 +481,21 @@ impl IconLibrary {
                 Some(LPARAM(icons.window_big.as_raw().0 as isize)),
             );
         }
+    }
+
+    /// Applies the small (title bar) and large (taskbar / Alt+Tab) icons for `category`
+    /// to `hwnd` via `WM_SETICON`.
+    ///
+    /// Callers must ensure `self` outlives `hwnd` (or clears the window icons first).
+    #[cfg(test)]
+    pub fn apply_to_window(&self, hwnd: HWND, category: PlanCategory) {
+        Self::apply_icons_to_window(hwnd, self.get(category));
+    }
+
+    /// Applies the active plan's icon (custom override if configured, otherwise built-in)
+    /// to `hwnd` via `WM_SETICON`.
+    pub fn apply_to_window_for_snapshot(&self, hwnd: HWND, snapshot: &PowerPlanSnapshot) {
+        Self::apply_icons_to_window(hwnd, self.icons_for_snapshot(snapshot));
     }
 
     /// Determines the icon category representing the active plan in `snapshot`.
